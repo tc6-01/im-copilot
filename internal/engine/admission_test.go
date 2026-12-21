@@ -95,7 +95,7 @@ admission_rules:
     description: "故障排查最小信息"
     max_rounds: ` + itoa(maxRounds) + `
     items:
-      - { key: version, label: "版本/环境", patterns: ['(?i)co-\d\.\d+'] }
+      - { key: version, label: "版本/环境", patterns: ['(?i)\bv\d+\.\d+'] }
       - { key: repro, label: "复现步骤", examples: ["打开文件 → 点导出"] }
       - { key: evidence, label: "报错截图或日志", satisfied_by_attachment: true }
 routes:
@@ -230,7 +230,7 @@ func TestAdmissionGateFullLoop(t *testing.T) {
 	// A colleague quote-replies to the reminder with @mention: version + repro, still no logs.
 	h.eng.HandleEvent(ctx, model.IMEvent{
 		ChannelID: "dingtalk_main", ChatID: "cid_1", MessageID: "msg_s1", QuotedMessageID: "sent_msg_1",
-		Sender: model.Sender{UserID: "u_colleague", Name: "李四"}, TriggerText: "@我 版本 co-1.8，复现：空间里上传 20MB 文件", ReceivedAt: time.Now().UnixMilli(),
+		Sender: model.Sender{UserID: "u_colleague", Name: "李四"}, TriggerText: "@我 版本 v1.8，复现：空间里上传 20MB 文件", ReceivedAt: time.Now().UnixMilli(),
 	})
 	tk, _ = h.st.GetTask(tk.ID)
 	if tk.State != model.StateAdmissionChecking {
@@ -289,6 +289,10 @@ func TestAdmissionGateFullLoop(t *testing.T) {
 	if len(pendingDraftsOfKind(h.st, tk.ID, "admission")) != 0 {
 		t.Fatal("stale reminder draft must be superseded after release")
 	}
+	// Earlier admission reminders are questions, not replies: the slow task still gets its interim draft.
+	if len(pendingDraftsOfKind(h.st, tk.ID, "interim")) != 1 {
+		t.Fatal("slow task released from the admission gate must still produce an interim draft")
+	}
 
 	events, _ := h.st.ListAdmissionEvents(tk.ID)
 	var kinds []string
@@ -323,7 +327,7 @@ func TestAdmissionUnrelatedDetachHandoffAndBypass(t *testing.T) {
 	h := newAdmissionHarness(t, 1, lc)
 	ctx := context.Background()
 
-	tk := h.firstTask(t, "@我 co-1.8 导出 PDF 失败")
+	tk := h.firstTask(t, "@我 v1.8 导出 PDF 失败")
 	if tk.State != model.StateAwaitingInfo {
 		t.Fatalf("expected AWAITING_INFO, got %s", tk.State)
 	}
@@ -393,7 +397,7 @@ func TestAdmissionDegradedManualSupplementAndConfigView(t *testing.T) {
 
 	// Manual supplement satisfying every item deterministically → re-check passes without the LLM.
 	h.st.SaveTask(func() *model.Task { tk.Attachments = []model.Attachment{{Type: "image", Name: "err.png"}}; return tk }())
-	rr := h.call(t, http.MethodPost, "/api/tasks/"+tk.ID+"/admission/supplement", map[string]any{"text": "环境 co-1.8"})
+	rr := h.call(t, http.MethodPost, "/api/tasks/"+tk.ID+"/admission/supplement", map[string]any{"text": "环境 v1.8"})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("manual supplement: %d %s", rr.Code, rr.Body.String())
 	}
@@ -403,7 +407,7 @@ func TestAdmissionDegradedManualSupplementAndConfigView(t *testing.T) {
 		t.Fatalf("expected PENDING_ADMISSION, got %s", tk.State)
 	}
 
-	rr = h.call(t, http.MethodPost, "/api/admission/dry-run", map[string]any{"rule": "incident", "text": "co-1.8"})
+	rr = h.call(t, http.MethodPost, "/api/admission/dry-run", map[string]any{"rule": "incident", "text": "v1.8"})
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"decision":"handoff"`) {
 		t.Fatalf("dry-run: %d %s", rr.Code, rr.Body.String())
 	}
@@ -417,5 +421,47 @@ func TestAdmissionDegradedManualSupplementAndConfigView(t *testing.T) {
 	}
 	if len(pendingDraftsOfKind(h.st, tk.ID, "admission")) != 0 {
 		t.Fatal("closing must supersede pending drafts")
+	}
+}
+
+// A crash between claiming a task for re-check (ADMISSION_CHECKING) and finishing the check must
+// not strand it: startup recovery re-enqueues the task and the pending supplement is evaluated.
+func TestRecoverOnStartupResumesAdmissionChecking(t *testing.T) {
+	lc := &admissionLLM{fakeLLM: fakeLLM{triageRes: llm.TriageResult{Intent: "incident_debug", Confidence: 0.95, Summary: "上传报507"}}}
+	lc.fn = func(in llm.AdmissionInput) llm.AdmissionResult {
+		return keywordVerdict(in, map[string]string{"repro": "复现", "evidence": "日志"}, "")
+	}
+	h := newAdmissionHarness(t, 2, lc)
+
+	tk := h.firstTask(t, "@我 v1.8 上传一直报 507")
+	if tk.State != model.StateAwaitingInfo {
+		t.Fatalf("expected AWAITING_INFO, got %s", tk.State)
+	}
+	if n, err := h.st.AddSupplements(tk.ID, []model.AdmissionEvent{{Source: "manual", SenderName: "审视台", Text: "复现：上传 200MB 文件；日志 ERR_UPLOAD_507"}}); err != nil || n != 1 {
+		t.Fatalf("add supplement: n=%d err=%v", n, err)
+	}
+	// Simulate the crash: the task was claimed for a re-check but never processed.
+	if ok, err := h.st.TransitionState(tk.ID, []string{model.StateAwaitingInfo}, model.StateAdmissionChecking); err != nil || !ok {
+		t.Fatalf("claim for re-check: ok=%v err=%v", ok, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = h.eng.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cur, _ := h.st.GetTask(tk.ID)
+		if cur.State == model.StateTracking && cur.AdmissionStatus == model.AdmissionPassed && cur.ExternalTaskID != "" {
+			if !strings.Contains(cur.AggregatedText, "ERR_UPLOAD_507") {
+				t.Fatalf("supplement should be merged into the dispatched context: %q", cur.AggregatedText)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task stranded after restart: state=%s admission=%s", cur.State, cur.AdmissionStatus)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

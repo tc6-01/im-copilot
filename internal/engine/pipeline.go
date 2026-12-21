@@ -218,7 +218,7 @@ func (e *Engine) moveToTracking(ctx context.Context, t *model.Task) {
 		t.TrackDeadlineMs = now + int64(e.cfg.Defaults.SlowTrackMaxHours)*3600*1000
 	}
 
-	if e.store.HasAnyDraft(t.ID) {
+	if e.store.HasReplyDraft(t.ID) {
 		_ = e.store.SaveTask(t)
 		e.emit("task_upserted", t)
 		return

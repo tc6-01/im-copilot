@@ -50,7 +50,7 @@ report_sinks:
 sanitize_profiles:
   strict:
     warn: [private_ip, secret, sql, stack_trace, internal_hostname, db_table]
-    allow_hosts: ["multica.example.com", "shimo.im"]
+    allow_hosts: ["multica.example.com", "docs.example.com"]
   engineering:
     warn: [private_ip, secret]
 admission_rules:
@@ -66,8 +66,8 @@ admission_rules:
       - key: version
         label: "版本 / 环境"
         description: "产品版本号或部署环境（私有化客户名 / 公有云）"
-        examples: ["co-1.8-delivery 私有化", "公有云 shimo.im"]
-        patterns: ['(?i)\bco-\d\.\d+[\w-]*', '私有化|公有云']
+        examples: ["v1.8 私有化", "公有云 SaaS"]
+        patterns: ['(?i)\bv\d+\.\d+[\w.-]*', '私有化|公有云']
       - key: repro
         label: "复现步骤"
         description: "从打开页面到出现问题的操作路径"
@@ -87,7 +87,7 @@ admission_rules:
     max_rounds: 1
     on_pass: confirm
     items:
-      - { key: target, label: "查询对象（链接 / ID）", description: "空间、文件或用户的链接或 ID", examples: ["https://shimo.im/space/xxxx"], patterns: ['https?://\S+'] }
+      - { key: target, label: "查询对象（链接 / ID）", description: "空间、文件或用户的链接或 ID", examples: ["https://docs.example.com/space/xxxx"], patterns: ['https?://\S+'] }
       - { key: time_range, label: "时间范围", description: "需要统计的起止时间", examples: ["12-01 ~ 12-07"] }
 routes:
   - name: "客服技术支持群"
@@ -100,7 +100,7 @@ routes:
     report_output: { mode: "optional", sink: "feishu_doc_support" }
     intent_dispatch:
       - { intent: "incident_debug", executor: "multica_internal", target_agent: "oncall-investigator", mode: "slow" }
-      - { intent: "doc_consult", executor: "multica_internal", target_agent: "shimo-expert", mode: "fast", admission_rule: "none" }
+      - { intent: "doc_consult", executor: "multica_internal", target_agent: "doc-expert", mode: "fast", admission_rule: "none" }
       - { intent: "data_query", executor: "multica_internal", target_agent: "data-analyst", mode: "slow", admission_rule: "data_query_basic" }
   - name: "后端研发群"
     match:
@@ -226,19 +226,19 @@ func (f *fakeExecutor) GetTaskStatus(_ context.Context, id string) (executor.Tas
 		return executor.TaskStatus{}, &executor.Error{Code: "NOT_FOUND", Message: id}
 	}
 	wait := 12 * time.Second
-	if t.agent == "shimo-expert" {
+	if t.agent == "doc-expert" {
 		wait = 2 * time.Second
 	}
 	if time.Since(t.created) < wait {
 		return executor.TaskStatus{State: executor.StateRunning, NativeURL: url}, nil
 	}
-	if t.agent == "shimo-expert" {
+	if t.agent == "doc-expert" {
 		return executor.TaskStatus{State: executor.StateCompleted, NativeURL: url,
 			Summary: "在文档右上角「…」→「历史版本」中选择目标版本，点击「还原此版本」即可；还原会生成一个新版本，不会丢失当前内容。",
 			Steps: []model.InvestigationStep{
 				{StepNo: 1, Action: "search_docs: 历史版本 还原", Source: "help-center", Finding: "命中帮助中心《查看与还原历史版本》", Status: "ok"},
 			},
-			References: []model.ReferenceItem{{Title: "查看与还原历史版本", URL: "https://shimo.im/help/history"}},
+			References: []model.ReferenceItem{{Title: "查看与还原历史版本", URL: "https://docs.example.com/help/history"}},
 		}, nil
 	}
 	return executor.TaskStatus{State: executor.StateCompleted, NativeURL: url,
@@ -309,7 +309,7 @@ func (fakeLLM) Rewrite(_ context.Context, kind, _, l3Summary, _, reportURL, task
 }
 
 var itemHeuristics = map[string]*regexp.Regexp{
-	"version":    regexp.MustCompile(`(?i)co-\d|v\d+\.\d+|私有化|公有云|版本\s*[:：]?\s*\S+`),
+	"version":    regexp.MustCompile(`(?i)v\d+\.\d+|私有化|公有云|版本\s*[:：]?\s*\S+`),
 	"repro":      regexp.MustCompile(`复现|步骤|→|->|点击|打开.*(点|再)`),
 	"evidence":   regexp.MustCompile(`(?i)日志|截图|错误码|ERR_|trace`),
 	"file_ref":   regexp.MustCompile(`https?://|文件\s*ID|guid`),
@@ -493,7 +493,7 @@ func (d *Demo) seed(ctx context.Context, st *store.Store) {
 	d.Say(ctx, "dingtalk_main", "cid_support", li, "这个客户昨天开始一直反馈上传慢", "", false, nil)
 	d.Say(ctx, "dingtalk_main", "cid_support", zhang, "@我 企业空间上传文件一直报 507，客户那边很急，帮忙看下", "", true, nil)
 	// 2. Complete incident → passes admission → dispatched → final draft with sanitize hits.
-	d.Say(ctx, "dingtalk_main", "cid_support", wang, "@我 co-1.8-delivery 私有化环境导出 PDF 失败。复现：打开销售台账表格 → 文件 → 导出 PDF，转圈 1 分钟后报 ERR_EXPORT_TIMEOUT，trace_id=7f3a9c", "", true, nil)
+	d.Say(ctx, "dingtalk_main", "cid_support", wang, "@我 v1.8 私有化环境导出 PDF 失败。复现：打开销售台账表格 → 文件 → 导出 PDF，转圈 1 分钟后报 ERR_EXPORT_TIMEOUT，trace_id=7f3a9c", "", true, nil)
 	// 3. Doc consult (no admission) → fast path.
 	d.Say(ctx, "dingtalk_main", "cid_support", li, "@我 文档里的历史版本怎么还原？", "", true, nil)
 	// 4. Small talk → AUTO_IGNORED.

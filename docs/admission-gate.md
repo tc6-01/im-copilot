@@ -2,6 +2,8 @@
 
 > 解决的问题：群里第一条报障往往缺版本 / 复现步骤 / 文件链接 / 报错证据，直接派给下游执行器会空转或反复 `blocked`。
 > 准入闸口位于「意图分类之后、派单之前」：AI 先校验上下文是否满足规则，不满足就向提问人追问，补齐后自动复验并派单，全程人工可兜底。
+>
+> 本文是专题深挖；字段、状态与 API 的权威定义以 [`technical-design.md`](technical-design.md) §3、§4、§6、§9 为准。
 
 ## 1. 配置 Schema（`routing.yaml`）
 
@@ -24,9 +26,9 @@ admission_rules:
       - key: version                # snake_case，唯一
         label: "版本 / 环境"
         description: "产品版本号或部署环境"
-        examples: ["co-1.8-delivery 私有化"]
+        examples: ["v1.8 私有化"]
         required: true              # 缺省 true；false 为选填，不阻塞派单
-        patterns: ['(?i)\bco-\d\.\d+']   # 正则快速通道：命中即满足，全部必填项命中时跳过 LLM
+        patterns: ['(?i)\bv\d+\.\d+']   # 正则快速通道：命中即满足，全部必填项命中时跳过 LLM
         satisfied_by_attachment: false   # true: 有任意图片/文件附件即满足（截图、日志文件）
 
 routes:
@@ -92,7 +94,7 @@ stateDiagram-v2
 | `check_json` | kind=check 时的结构化结果 |
 | `raw_event_json` | @ 补充的原始 IMEvent，被判为新问题时用于拆出新任务 |
 
-唯一索引 `uq_admission_supplement_msg(task_id, message_id) WHERE kind='supplement'`：@ 事件流、非 @ 拉取、断线补偿三路重叠时同一条消息只入账一次。
+唯一索引 `uq_admission_supplement_msg(task_id, message_id) WHERE kind='supplement' AND message_id != ''`：@ 事件流、非 @ 拉取、断线补偿三路重叠时同一条消息只入账一次。
 缺项提醒复用 `drafts` 表（`kind='admission'`），沿用审视台的脱敏扫描、ApprovalRecord、外发回执与过期机制。
 
 ## 4. AI 结构化校验
@@ -110,7 +112,7 @@ stateDiagram-v2
 
    输出：
    ```json
-   {"items":[{"key":"version","status":"satisfied","evidence":"co-1.8"}],
+   {"items":[{"key":"version","status":"satisfied","evidence":"v1.8"}],
     "passed":false,"confidence":0.82,"question":"…","reason":"…","unrelated_supplement_ids":[]}
    ```
 3. **归一**（`Finalize`）：按规则顺序合并预检与 LLM 结论；**不信任 LLM 的 `passed`**，由必填项逐项重算；两者不一致时置信度 ×0.6；LLM 无话术时用确定性模板 `FallbackQuestion`。

@@ -77,8 +77,8 @@ admission_rules:
       - key: version
         label: "版本 / 环境"
         description: "产品版本号或部署环境（私有化客户名 / 公有云）"
-        examples: ["co-1.8-delivery 私有化"]
-        patterns: ['(?i)\bco-\d\.\d+[\w-]*']
+        examples: ["v1.8 私有化"]
+        patterns: ['(?i)\bv\d+\.\d+[\w.-]*']
       - key: repro
         label: "复现步骤"
         description: "从打开页面到出现问题的操作路径"
@@ -98,7 +98,7 @@ admission_rules:
     max_rounds: 1
     on_pass: confirm
     items:
-      - { key: target, label: "查询对象（链接 / ID）", examples: ["https://shimo.im/space/xxxx"], patterns: ['https?://\S+'] }
+      - { key: target, label: "查询对象（链接 / ID）", examples: ["https://docs.example.com/space/xxxx"], patterns: ['https?://\S+'] }
       - { key: time_range, label: "时间范围", examples: ["12-01 ~ 12-07"] }
 
 routes:
@@ -116,7 +116,7 @@ routes:
     intent_dispatch:
       - intent: "doc_consult"
         executor: "multica_internal"
-        target_agent: "shimo-expert"
+        target_agent: "doc-expert"
         mode: "fast"
         admission_rule: "none"
       - intent: "incident_debug"
@@ -144,5 +144,5 @@ routes:
         mode: "slow"
       - intent: "doc_consult"
         executor: "multica_internal"
-        target_agent: "shimo-expert"
+        target_agent: "doc-expert"
         mode: "fast"

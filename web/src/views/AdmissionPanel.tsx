@@ -91,7 +91,7 @@ export function AdmissionPanel(props: { detail: TaskDetail; onChanged: () => voi
       <Timeline events={events} />
 
       <PromptModal open={modal === 'supplement'} title="人工补录上下文" multiline label="补录内容（例如私聊中拿到的版本、文件链接等）" required
-        placeholder="版本 co-1.8-delivery；复现：打开文件 → 导出 PDF；报错 ERR_EXPORT_TIMEOUT" confirmText="补录并重新校验"
+        placeholder="版本 v1.8；复现：打开文件 → 导出 PDF；报错 ERR_EXPORT_TIMEOUT" confirmText="补录并重新校验"
         onClose={() => setModal('')} onConfirm={(v) => run(() => api.supplement(task.id, v), '已补录，正在重新校验')} />
       <PromptModal open={modal === 'bypass'} title="跳过准入直接派单" label="原因（会写入下游任务）" placeholder="例如：客户紧急，先派单边查边补" danger confirmText="跳过并派单"
         onClose={() => setModal('')} onConfirm={(v) => run(() => api.release(task.id, 'bypass', v), '已跳过准入并派单')}>

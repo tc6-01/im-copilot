@@ -15,12 +15,12 @@ func TestMulticaGetTaskStatusV017Payload(t *testing.T) {
 	fakeBin := filepath.Join(dir, "multica")
 	script := `#!/bin/sh
 case "$1 $2 $3" in
-  "issue get DELIVERY-428")
+  "issue get SUP-42")
     cat <<'EOF'
-{"id":"01a28de9-448e-700a-a427-903cf127a9ef","identifier":"DELIVERY-428","status":"in_review","title":"时区展示错误"}
+{"id":"9f1c2a7e-0000-4000-8000-000000000042","identifier":"SUP-42","status":"in_review","title":"时区展示错误"}
 EOF
     ;;
-  "issue runs DELIVERY-428")
+  "issue runs SUP-42")
     cat <<'EOF'
 [
   {
@@ -73,14 +73,14 @@ esac
 		"app_url": "http://multica.example.internal:3000/my-workspace",
 	}, cliexec.New())
 
-	st, err := m.GetTaskStatus(context.Background(), "DELIVERY-428")
+	st, err := m.GetTaskStatus(context.Background(), "SUP-42")
 	if err != nil {
 		t.Fatalf("GetTaskStatus failed: %v", err)
 	}
 	if st.State != StateCompleted {
 		t.Fatalf("expected StateCompleted, got %s", st.State)
 	}
-	wantURL := "http://multica.example.internal:3000/my-workspace/issues/DELIVERY-428#comment-cmt-agent-2"
+	wantURL := "http://multica.example.internal:3000/my-workspace/issues/SUP-42#comment-cmt-agent-2"
 	if st.NativeURL != wantURL {
 		t.Fatalf("expected NativeURL %q, got %q", wantURL, st.NativeURL)
 	}

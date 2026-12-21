@@ -16,7 +16,7 @@ executors:
 admission_rules:
   basic:
     items:
-      - { key: version, label: "版本/环境", patterns: ['(?i)co-\d\.\d'] }
+      - { key: version, label: "版本/环境", patterns: ['(?i)\bv\d+\.\d+'] }
       - { key: evidence, label: "报错截图或日志", satisfied_by_attachment: true }
       - { key: note, label: "备注", required: false }
   strict_incident:
@@ -49,7 +49,7 @@ func TestAdmissionRuleDefaultsAndPrecedence(t *testing.T) {
 	if basic.Items[2].IsRequired() || !basic.Items[0].IsRequired() {
 		t.Fatal("required flag defaults wrong")
 	}
-	if got := basic.Items[0].Match("环境是 CO-1.8 delivery"); got != "CO-1.8" {
+	if got := basic.Items[0].Match("环境是 V1.8 私有化"); got != "V1.8" {
 		t.Fatalf("pattern match = %q", got)
 	}
 
@@ -68,7 +68,7 @@ func TestAdmissionRuleValidation(t *testing.T) {
 	bad := map[string]string{
 		"undefined ref":   strings.Replace(admissionYAML, `admission_rule: "strict_incident"`, `admission_rule: "nope"`, 1),
 		"bad ask_mode":    strings.Replace(admissionYAML, "ask_mode: auto", "ask_mode: always", 1),
-		"bad pattern":     strings.Replace(admissionYAML, `patterns: ['(?i)co-\d\.\d']`, `patterns: ['(']`, 1),
+		"bad pattern":     strings.Replace(admissionYAML, `patterns: ['(?i)\bv\d+\.\d+']`, `patterns: ['(']`, 1),
 		"bad key":         strings.Replace(admissionYAML, "key: repro", "key: Repro-Steps", 1),
 		"no required":     strings.Replace(admissionYAML, `{ key: repro, label: "复现步骤" }`, `{ key: repro, label: "复现步骤", required: false }`, 1),
 		"bad on_timeout":  strings.Replace(admissionYAML, "on_timeout: dispatch", "on_timeout: drop", 1),

@@ -26,11 +26,11 @@ channel (dws / lark-cli)
 
 ## 核心不变量
 
-1. **状态跃迁走 CAS**：所有任务状态修改统一调用 Store 的 `TransitionState` / `SaveTaskIfState`，避免并发 worker 与人工操作互相覆盖。
+1. **状态跃迁走 CAS**：新增或修改的状态跃迁一律使用 Store 的 `TransitionState` / `SaveTaskIfState`（冲突时 HTTP 返回 409）；准入闸口已全量使用，存量 `SaveTask` 路径的迁移清单见 `docs/technical-design.md` §3.8 / §11。
 2. **准入判定 fail-closed**：准入是否通过由代码按必填项逐项重算，不采信 LLM 返回的 `passed` 字段；LLM 异常一律转人工，禁止静默放行。
 3. **外发必须脱敏且人工审批**：对外发群消息经过 `sanitize` 检查与人工确认；唯一例外是 `ask_mode: auto` 的缺项提醒，命中脱敏即回退人工确认。
 4. **配置与凭证最小暴露**：`/api/config` 只返回插件配置键名，不返回值；保持 `routing.local.yaml`、二进制、数据库和真实密钥在 `.gitignore` 中。
-5. **不吞持久化错误**：状态/数据写入错误必须记录日志并暴露到任务错误字段或事件流，禁止用 `_ =` 忽略。
+5. **不吞持久化错误**：新代码的状态/数据写入错误必须记录日志并暴露到任务错误字段或事件流，不要再新增 `_ =` 忽略；存量调用的统一收敛见 `docs/design-review.md` P0-7。
 
 ## 代码规范
 
@@ -49,4 +49,5 @@ channel (dws / lark-cli)
 - 改准入规则 / 状态机 / 多轮补充归并 → `docs/admission-gate.md`
 - 改前端审视台 / REST API / SSE → `docs/web-console.md`
 - 查已知 P0/P1 优化项 → `docs/design-review.md`
-- 查完整需求、技术背景与接入步骤 → `docs/PRD.md`、`docs/technical-design.md`、`docs/onboarding-guide.md`
+- **完整实现总览（唯一权威：Schema、状态机、API、已实现 vs 路线图）** → `docs/technical-design.md`
+- 查需求背景与接入步骤 → `docs/PRD.md`、`docs/onboarding-guide.md`

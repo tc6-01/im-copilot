@@ -1,6 +1,6 @@
 package model
 
-// Task states. Keep in sync with docs/technical-design.md §状态机 and web/src/api.ts.
+// Task states. Keep in sync with docs/technical-design.md §4 (状态机) and web/src/labels.ts.
 const (
 	StateAggregating       = "AGGREGATING"
 	StateTriaging          = "TRIAGING"
@@ -66,8 +66,8 @@ type AdmissionEvent struct {
 	ID          string          `json:"id"`
 	TaskID      string          `json:"task_id"`
 	Kind        string          `json:"kind"`   // check | reminder_drafted | reminder_sent | supplement | released | handoff | timeout | closed
-	Status      string          `json:"status"` // supplement: pending | merged | ignored
-	Source      string          `json:"source"` // mention | poll | manual | system
+	Status      string          `json:"status"` // supplement: pending | merged | ignored | detached
+	Source      string          `json:"source"` // mention | poll | manual | system | human | send | copied
 	MessageID   string          `json:"message_id,omitempty"`
 	SenderID    string          `json:"sender_id,omitempty"`
 	SenderName  string          `json:"sender_name,omitempty"`

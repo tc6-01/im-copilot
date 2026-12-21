@@ -649,11 +649,13 @@ func (s *Store) ListDrafts(stateFilter string) ([]*model.Draft, error) {
 	return drafts, nil
 }
 
-func (s *Store) HasAnyDraft(taskID string) bool {
+// HasReplyDraft reports whether the task already has a reply draft (interim / final / failure / manual).
+// Admission reminders are questions to the asker, not replies, so they do not count.
+func (s *Store) HasReplyDraft(taskID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var cnt int
-	_ = s.db.QueryRow(`SELECT COUNT(1) FROM drafts WHERE task_id = ?`, taskID).Scan(&cnt)
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM drafts WHERE task_id = ? AND kind != 'admission'`, taskID).Scan(&cnt)
 	return cnt > 0
 }
 

@@ -20,7 +20,7 @@ admission_rules:
   incident:
     min_confidence: 0.7
     items:
-      - { key: version, label: "版本/环境", examples: ["co-1.8-delivery"], patterns: ['(?i)co-\d\.\d+'] }
+      - { key: version, label: "版本/环境", examples: ["v1.8"], patterns: ['(?i)\bv\d+\.\d+'] }
       - { key: repro, label: "复现步骤", examples: ["打开文件 → 点导出"] }
       - { key: evidence, label: "报错截图或日志", satisfied_by_attachment: true }
       - { key: note, label: "备注", required: false }
@@ -34,8 +34,8 @@ admission_rules:
 
 func TestPrecheckPatternsAndAttachments(t *testing.T) {
 	rule := testRule(t)
-	pre := Precheck(rule, "环境 co-1.8 导出 PDF 报错", []model.Attachment{{Type: "image", Name: "err.png"}})
-	if pre["version"] != "co-1.8" || !strings.Contains(pre["evidence"], "err.png") {
+	pre := Precheck(rule, "环境 v1.8 导出 PDF 报错", []model.Attachment{{Type: "image", Name: "err.png"}})
+	if pre["version"] != "v1.8" || !strings.Contains(pre["evidence"], "err.png") {
 		t.Fatalf("unexpected precheck: %+v", pre)
 	}
 	if _, ok := pre["repro"]; ok || AllRequiredSatisfied(rule, pre) {
@@ -48,7 +48,7 @@ func TestFinalizeNeverTrustsLLMPassedFlag(t *testing.T) {
 	res := &llm.AdmissionResult{
 		Passed: true, Confidence: 0.9, Question: "",
 		Items: []llm.AdmissionItemVerdict{
-			{Key: "version", Status: "satisfied", Evidence: "co-1.8"},
+			{Key: "version", Status: "satisfied", Evidence: "v1.8"},
 			{Key: "repro", Status: "partial", Evidence: "之前好好的"},
 			// evidence omitted -> missing
 		},
@@ -73,11 +73,11 @@ func TestFinalizeNeverTrustsLLMPassedFlag(t *testing.T) {
 
 func TestFinalizeDegradedAndDeterministicPass(t *testing.T) {
 	rule := testRule(t)
-	chk := Finalize("incident", rule, map[string]string{"version": "co-1.8"}, nil, errors.New("LLM_API_KEY is not set"), 1, "initial", "")
+	chk := Finalize("incident", rule, map[string]string{"version": "v1.8"}, nil, errors.New("LLM_API_KEY is not set"), 1, "initial", "")
 	if chk.Passed || !chk.Degraded || Decide(rule, chk, 0) != DecisionHandoff {
 		t.Fatalf("LLM outage must hand off to a human, got %+v", chk)
 	}
-	all := map[string]string{"version": "co-1.8", "repro": "x", "evidence": "附件：a.png"}
+	all := map[string]string{"version": "v1.8", "repro": "x", "evidence": "附件：a.png"}
 	chk = Finalize("incident", rule, all, nil, nil, 1, "initial", "")
 	if !chk.Passed || chk.Confidence != 1 || Decide(rule, chk, 0) != DecisionDispatch {
 		t.Fatalf("deterministic pass should dispatch, got %+v", chk)

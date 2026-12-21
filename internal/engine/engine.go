@@ -112,7 +112,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		return nil
 	})
 
-	// Slow tracker + draft reaper (30s tick).
+	// Slow tracker + admission supplement poller + draft reaper (5s tick, due-time driven).
 	g.Go(func() error {
 		e.trackerLoop(gctx)
 		return nil
@@ -138,7 +138,7 @@ func (e *Engine) Run(ctx context.Context) error {
 
 func (e *Engine) recoverOnStartup(ctx context.Context) {
 	// 1. Resume in-flight tasks.
-	inFlight, err := e.store.ListTasksByStates(model.StateTriaging, model.StateDispatching, model.StateRunning)
+	inFlight, err := e.store.ListTasksByStates(model.StateTriaging, model.StateAdmissionChecking, model.StateDispatching, model.StateRunning)
 	if err == nil {
 		for _, t := range inFlight {
 			switch t.State {
