@@ -98,3 +98,48 @@ esac
 		t.Fatalf("unexpected step Finding: %+v", step)
 	}
 }
+
+func TestMulticaCreateTaskPassesTriggerStatusAndAllowDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	argLog := filepath.Join(dir, "args.log")
+	fakeBin := filepath.Join(dir, "multica")
+	script := `#!/bin/sh
+echo "$@" >> "` + argLog + `"
+case "$1 $2" in
+  "issue create")
+    cat >/dev/null
+    echo '{"id":"uuid-1","identifier":"SUP-9"}'
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewMultica("multica-cli", "multica_internal", map[string]string{"bin": fakeBin, "app_url": "http://m.example/ws"}, cliexec.New())
+	created, err := m.CreateTask(context.Background(), CreateParams{TargetAgent: "oncall", Title: "t", Description: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.TaskURL != "http://m.example/ws/issues/SUP-9" {
+		t.Fatalf("unexpected url %q", created.TaskURL)
+	}
+	raw, _ := os.ReadFile(argLog)
+	first := strings.SplitN(string(raw), "\n", 2)[0]
+	if !strings.Contains(first, "--status todo") || !strings.Contains(first, "--allow-duplicate") {
+		t.Fatalf("expected --status todo and --allow-duplicate on create, got: %s", first)
+	}
+
+	m2 := NewMultica("multica-cli", "x", map[string]string{"bin": fakeBin, "create_status": "none", "allow_duplicate": "false"}, cliexec.New())
+	_ = os.Remove(argLog)
+	if _, err := m2.CreateTask(context.Background(), CreateParams{TargetAgent: "oncall", Title: "t", Description: "d"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(argLog)
+	first = strings.SplitN(string(raw), "\n", 2)[0]
+	if strings.Contains(first, "--status") || strings.Contains(first, "--allow-duplicate") {
+		t.Fatalf("expected opt-out to drop flags, got: %s", first)
+	}
+}
