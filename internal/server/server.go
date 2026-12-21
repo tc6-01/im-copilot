@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +17,6 @@ import (
 	"im-copilot/internal/store"
 )
 
-//go:embed ui.html
-var uiHTML []byte
-
 type Server struct {
 	addr    string
 	eng     *engine.Engine
@@ -35,7 +31,15 @@ func New(addr string, eng *engine.Engine, st *store.Store, scanner *sanitize.Sca
 	}
 	s := &Server{addr: addr, eng: eng, st: st, scanner: scanner}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", s.handleIndex)
+	mux.Handle("GET /", staticHandler())
+	mux.HandleFunc("GET /api/tasks", s.handleListTasks)
+	mux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
+	mux.HandleFunc("POST /api/tasks/{id}/admission/supplement", s.handleAdmissionSupplement)
+	mux.HandleFunc("POST /api/tasks/{id}/admission/recheck", s.handleAdmissionRecheck)
+	mux.HandleFunc("POST /api/tasks/{id}/admission/release", s.handleAdmissionRelease)
+	mux.HandleFunc("POST /api/tasks/{id}/close", s.handleCloseTask)
+	mux.HandleFunc("POST /api/admission/dry-run", s.handleAdmissionDryRun)
+	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /api/events", s.handleSSE)
 	mux.HandleFunc("GET /api/drafts", s.handleListDrafts)
 	mux.HandleFunc("GET /api/tasks/ignored", s.handleListIgnored)
@@ -74,11 +78,6 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 func (s *Server) Handler() http.Handler { return s.httpSrv.Handler }
-
-func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(uiHTML)
-}
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)

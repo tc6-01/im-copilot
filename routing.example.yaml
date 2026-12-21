@@ -13,6 +13,7 @@ defaults:
   unmatched_intent: "manual"
   sanitize_profile: "strict"
   interim_with_task_url: true
+  admission_rule: ""            # 全局默认准入规则；空或 "none" = 不启用
   report_output:
     mode: "none"
 
@@ -35,6 +36,8 @@ executors:
       profile: "internal"
       app_url: "https://app.multica.internal"
       server_url: "https://api.multica.internal"
+      create_status: "todo"       # 显式触发 Agent run；"none" 表示沿用服务端默认
+      allow_duplicate: "true"     # 上游已做 LLM 查重，跳过服务端活跃重复拒绝
   # orca_local:
   #   adapter: "orca-cli"
   #   config:
@@ -60,6 +63,44 @@ sanitize_profiles:
   engineering:
     warn: [private_ip, secret]
 
+# 派单前准入规则（Admission Gate），详见 docs/admission-gate.md
+admission_rules:
+  incident_basic:
+    description: "故障排查派单前的最小信息集"
+    max_rounds: 2
+    ask_mode: confirm             # confirm: 审视台确认后发群 | auto: 自动发群（命中脱敏风险时退回人工）
+    on_pass: auto                 # auto: 通过即派单 | confirm: 人工确认放行
+    timeout_min: 240
+    on_timeout: manual            # manual | dispatch | close
+    poll_interval_sec: 30
+    items:
+      - key: version
+        label: "版本 / 环境"
+        description: "产品版本号或部署环境（私有化客户名 / 公有云）"
+        examples: ["co-1.8-delivery 私有化"]
+        patterns: ['(?i)\bco-\d\.\d+[\w-]*']
+      - key: repro
+        label: "复现步骤"
+        description: "从打开页面到出现问题的操作路径"
+        examples: ["打开表格 → 文件 → 导出 PDF"]
+      - key: evidence
+        label: "报错截图 / 日志"
+        description: "报错提示、错误码、trace_id 或截图"
+        examples: ["截图，或错误码 ERR_EXPORT_TIMEOUT"]
+        satisfied_by_attachment: true
+        patterns: ['(?i)ERR_[A-Z_]+|trace_?id[=:]\s*\w+']
+      - key: file_ref
+        label: "文件 / 空间链接"
+        description: "出问题的文件或空间链接"
+        required: false
+  data_query_basic:
+    description: "数据查询需要明确对象与时间范围"
+    max_rounds: 1
+    on_pass: confirm
+    items:
+      - { key: target, label: "查询对象（链接 / ID）", examples: ["https://shimo.im/space/xxxx"], patterns: ['https?://\S+'] }
+      - { key: time_range, label: "时间范围", examples: ["12-01 ~ 12-07"] }
+
 routes:
   - name: "客服技术支持群-全量路由"
     match:
@@ -71,11 +112,13 @@ routes:
     report_output:
       mode: "optional"
       sink: "feishu_doc_support"
+    admission_rule: "incident_basic"
     intent_dispatch:
       - intent: "doc_consult"
         executor: "multica_internal"
         target_agent: "shimo-expert"
         mode: "fast"
+        admission_rule: "none"
       - intent: "incident_debug"
         executor: "multica_internal"
         target_agent: "oncall-investigator"
@@ -84,6 +127,7 @@ routes:
         executor: "multica_internal"
         target_agent: "data-analyst"
         mode: "slow"
+        admission_rule: "data_query_basic"
 
   - name: "后端研发群-仅技术与故障"
     match:

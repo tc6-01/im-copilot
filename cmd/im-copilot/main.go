@@ -17,6 +17,7 @@ import (
 	"im-copilot/internal/channel"
 	"im-copilot/internal/cliexec"
 	"im-copilot/internal/config"
+	"im-copilot/internal/demo"
 	"im-copilot/internal/engine"
 	"im-copilot/internal/executor"
 	"im-copilot/internal/llm"
@@ -40,6 +41,8 @@ func main() {
 		runValidate(os.Args[2:])
 	case "doctor":
 		runDoctor(os.Args[2:])
+	case "demo":
+		runDemo(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -47,7 +50,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: im-copilot <serve|validate|doctor> [flags]\n")
+	fmt.Fprintf(os.Stderr, "Usage: im-copilot <serve|validate|doctor|demo> [flags]\n")
 }
 
 func defaultDataDir() string {
@@ -232,4 +235,30 @@ func runServe(args []string) {
 		os.Exit(1)
 	}
 	logger.Info("im-copilot stopped cleanly")
+}
+
+// runDemo starts the console with in-memory fakes and seeded scenarios (no external CLIs needed).
+func runDemo(args []string) {
+	fs := flag.NewFlagSet("demo", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "directory for demo.db (default: a fresh temp dir)")
+	listen := fs.String("listen", "127.0.0.1:18890", "loopback listen address")
+	_ = fs.Parse(args)
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	if *dataDir == "" {
+		d, err := os.MkdirTemp("", "im-copilot-demo-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		*dataDir = d
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	fmt.Printf("IM Copilot demo console: http://%s  (data: %s)\n", *listen, *dataDir)
+	fmt.Println(`simulate a group message: curl -XPOST http://` + *listen + `/api/demo/message -d '{"chat_id":"cid_support","user_id":"u_zhang","name":"张三","text":"日志 ERR_UPLOAD_507","mention":false}'`)
+	if err := demo.Run(ctx, *listen, *dataDir, logger); err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
