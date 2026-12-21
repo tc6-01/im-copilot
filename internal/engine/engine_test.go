@@ -33,20 +33,31 @@ type fakeChannel struct {
 	followMsgs []model.ContextMessage
 	sendResult channel.SendResult
 	sentTexts  []string
+	fetchFn    func(p channel.FetchContextParams) []model.ContextMessage
 	mu         sync.Mutex
 }
 
-func (f *fakeChannel) AdapterType() string                          { return "fake" }
-func (f *fakeChannel) ChannelID() string                            { return f.id }
-func (f *fakeChannel) Capabilities() channel.Capabilities           { return channel.Capabilities{SupportsThreadReply: true, SupportsSendAsUser: true} }
+func (f *fakeChannel) AdapterType() string { return "fake" }
+func (f *fakeChannel) ChannelID() string   { return f.id }
+func (f *fakeChannel) Capabilities() channel.Capabilities {
+	return channel.Capabilities{SupportsThreadReply: true, SupportsSendAsUser: true}
+}
 func (f *fakeChannel) SelfUserID(_ context.Context) (string, error) { return "u_self", nil }
-func (f *fakeChannel) ResolveChatName(_ context.Context, _ string) string { return "客服技术支持群" }
+func (f *fakeChannel) ResolveChatName(_ context.Context, _ string) string {
+	return "客服技术支持群"
+}
 func (f *fakeChannel) EnrichEvent(_ context.Context, _ *model.IMEvent, _ string) {}
 func (f *fakeChannel) SubscribeEvents(ctx context.Context, _ chan<- model.IMEvent) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
-func (f *fakeChannel) FetchContext(_ context.Context, _ channel.FetchContextParams) ([]model.ContextMessage, error) {
+func (f *fakeChannel) FetchContext(_ context.Context, p channel.FetchContextParams) ([]model.ContextMessage, error) {
+	f.mu.Lock()
+	fn := f.fetchFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(p), nil
+	}
 	return f.followMsgs, nil
 }
 func (f *fakeChannel) ListMentionsSince(_ context.Context, _ string, _ int64) ([]model.IMEvent, error) {
@@ -65,11 +76,14 @@ func (f *fakeChannel) SendMessage(_ context.Context, p channel.SendParams) chann
 	}
 	return res
 }
-func (f *fakeChannel) Health(_ context.Context) model.HealthStatus { return model.HealthStatus{OK: true} }
+func (f *fakeChannel) Health(_ context.Context) model.HealthStatus {
+	return model.HealthStatus{OK: true}
+}
 
 type fakeExecutor struct {
 	mu          sync.Mutex
 	createCount int
+	lastCreate  executor.CreateParams
 	status      executor.TaskStatus
 }
 
@@ -78,10 +92,11 @@ func (f *fakeExecutor) ExecutorID() string  { return "multica_internal" }
 func (f *fakeExecutor) SearchTasks(_ context.Context, _ executor.SearchParams) ([]model.CandidateTask, error) {
 	return nil, nil
 }
-func (f *fakeExecutor) CreateTask(_ context.Context, _ executor.CreateParams) (executor.CreatedTask, error) {
+func (f *fakeExecutor) CreateTask(_ context.Context, p executor.CreateParams) (executor.CreatedTask, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createCount++
+	f.lastCreate = p
 	return executor.CreatedTask{TaskID: "SUP-128", TaskURL: "https://app.multica.internal/issues/SUP-128"}, nil
 }
 func (f *fakeExecutor) AppendToTask(_ context.Context, _ executor.AppendParams) error { return nil }
@@ -90,7 +105,9 @@ func (f *fakeExecutor) GetTaskStatus(_ context.Context, _ string) (executor.Task
 	defer f.mu.Unlock()
 	return f.status, nil
 }
-func (f *fakeExecutor) Health(_ context.Context) model.HealthStatus { return model.HealthStatus{OK: true} }
+func (f *fakeExecutor) Health(_ context.Context) model.HealthStatus {
+	return model.HealthStatus{OK: true}
+}
 
 type fakeSink struct {
 	mu      sync.Mutex

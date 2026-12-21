@@ -155,8 +155,10 @@ CREATE TABLE IF NOT EXISTS chat_names (
     PRIMARY KEY (channel_id, chat_id)
 );
 `
-	_, err := s.db.Exec(ddl)
-	return err
+	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	return s.migrateAdmission()
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
@@ -209,15 +211,38 @@ func (s *Store) GetCachedChatName(channelID, chatID string) string {
 	return name
 }
 
-// AcceptOrFilterEvent atomically enforces idempotency_key, updates channel checkpoint,
-// and creates or extends an AGGREGATING task with a sliding debounce window.
-func (s *Store) AcceptOrFilterEvent(ev model.IMEvent, filterOutcome, routeName string, windowMs, maxWaitMs int64) (task *model.Task, duplicate bool, err error) {
+// AcceptResult describes what AcceptEvent did with an inbound event.
+type AcceptResult struct {
+	Task      *model.Task
+	Duplicate bool
+	// Supplement is true when the event was attached to a task held by the admission gate;
+	// NeedsRecheck is true when this call claimed that task for a re-check (caller must enqueue).
+	Supplement   bool
+	NeedsRecheck bool
+}
+
+// AcceptOrFilterEvent is kept for backward compatibility; see AcceptEvent.
+func (s *Store) AcceptOrFilterEvent(ev model.IMEvent, filterOutcome, routeName string, windowMs, maxWaitMs int64) (*model.Task, bool, error) {
+	r, err := s.AcceptEvent(ev, filterOutcome, routeName, windowMs, maxWaitMs)
+	return r.Task, r.Duplicate, err
+}
+
+// AcceptEvent atomically enforces idempotency_key, updates channel checkpoint, and either
+// attaches the event as an admission supplement or creates/extends an AGGREGATING task.
+func (s *Store) AcceptEvent(ev model.IMEvent, filterOutcome, routeName string, windowMs, maxWaitMs int64) (AcceptResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var out AcceptResult
+	task, dup, sup, recheck, err := s.acceptLocked(ev, filterOutcome, routeName, windowMs, maxWaitMs)
+	out.Task, out.Duplicate, out.Supplement, out.NeedsRecheck = task, dup, sup, recheck
+	return out, err
+}
+
+func (s *Store) acceptLocked(ev model.IMEvent, filterOutcome, routeName string, windowMs, maxWaitMs int64) (task *model.Task, duplicate, supplement, recheck bool, err error) {
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -229,10 +254,10 @@ func (s *Store) AcceptOrFilterEvent(ev model.IMEvent, filterOutcome, routeName s
 		ev.IdempotencyKey, ev.ChannelID, ev.ChatID, ev.MessageID, string(rawJSON), filterOutcome, ev.ReceivedAt, now,
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, true, nil
+		return nil, true, false, false, nil
 	}
 
 	eventTs := ev.ReceivedAt
@@ -248,71 +273,40 @@ func (s *Store) AcceptOrFilterEvent(ev model.IMEvent, filterOutcome, routeName s
 		ev.ChannelID, eventTs, now,
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 
 	if filterOutcome != "accepted" {
-		return nil, false, tx.Commit()
+		return nil, false, false, false, tx.Commit()
 	}
 
-	var existingID, aggText, attJSON string
-	var firstMs int64
-	err = tx.QueryRow(
-		`SELECT id, aggregated_text, attachments_json, debounce_first_ms FROM tasks
-		 WHERE state = 'AGGREGATING' AND channel_id = ? AND chat_id = ? AND thread_id = ? AND sender_id = ?
-		 LIMIT 1`,
-		ev.ChannelID, ev.ChatID, ev.ThreadID, ev.Sender.UserID,
-	).Scan(&existingID, &aggText, &attJSON, &firstMs)
-
-	var taskID string
-	if errors.Is(err, sql.ErrNoRows) {
-		taskID = "tsk_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-		firstMs = now
-		expireMs := now + windowMs
-		attBytes, _ := json.Marshal(ev.Attachments)
-		_, err = tx.Exec(
-			`INSERT INTO tasks(id, channel_id, chat_id, chat_name, thread_id, sender_id, sender_name, anchor_message_id,
-			 route_name, state, debounce_first_ms, debounce_expire_ms, aggregated_text, attachments_json, created_at_ms, updated_at_ms)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'AGGREGATING', ?, ?, ?, ?, ?, ?)`,
-			taskID, ev.ChannelID, ev.ChatID, ev.ChatName, ev.ThreadID, ev.Sender.UserID, ev.Sender.Name, ev.MessageID,
-			routeName, firstMs, expireMs, strings.TrimSpace(ev.TriggerText), string(attBytes), now, now,
-		)
-		if err != nil {
-			return nil, false, err
+	// Admission supplement: a mention from the asker (or a quote-reply to the anchor/reminder)
+	// while a task is AWAITING_INFO is routed to that task instead of opening a new one.
+	taskID, matched, err := s.matchAwaitingLocked(tx, ev)
+	if err != nil {
+		return nil, false, false, false, err
+	}
+	if matched {
+		supplement = true
+		if recheck, err = s.attachMentionSupplementLocked(tx, taskID, ev, now); err != nil {
+			return nil, false, false, false, err
 		}
-	} else if err != nil {
-		return nil, false, err
 	} else {
-		taskID = existingID
-		expireMs := now + windowMs
-		if capMs := firstMs + maxWaitMs; expireMs > capMs {
-			expireMs = capMs
-		}
-		var atts []model.Attachment
-		_ = json.Unmarshal([]byte(attJSON), &atts)
-		atts = append(atts, ev.Attachments...)
-		attBytes, _ := json.Marshal(atts)
-		combined := strings.TrimSpace(aggText + "\n" + strings.TrimSpace(ev.TriggerText))
-		_, err = tx.Exec(
-			`UPDATE tasks SET debounce_expire_ms = ?, aggregated_text = ?, attachments_json = ?,
-			 chat_name = CASE WHEN ? != '' THEN ? ELSE chat_name END, updated_at_ms = ?
-			 WHERE id = ?`,
-			expireMs, combined, string(attBytes), ev.ChatName, ev.ChatName, now, taskID,
-		)
+		taskID, err = s.aggregateLocked(tx, ev, routeName, windowMs, maxWaitMs, now)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, false, err
 		}
 	}
 
 	if _, err = tx.Exec(`UPDATE task_events SET task_id = ? WHERE idempotency_key = ?`, taskID, ev.IdempotencyKey); err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 
 	t, err := s.getTaskLocked(taskID)
-	return t, false, err
+	return t, false, supplement, recheck, err
 }
 
 const taskCols = `id, channel_id, chat_id, chat_name, thread_id, sender_id, sender_name, anchor_message_id,
@@ -320,11 +314,13 @@ route_name, state, debounce_first_ms, debounce_expire_ms, aggregated_text, conte
 intent, intent_confidence, summary, keywords_json, executor_id, target_agent, dispatch_mode, dedup_decision,
 external_task_id, external_task_url, l3_summary, l3_root_cause, l3_steps_json, l3_limitations, l3_references_json,
 report_mode, report_sink_id, report_doc_id, report_url, report_sink_error, next_poll_at_ms, track_deadline_ms,
-last_error, created_at_ms, updated_at_ms`
+last_error, created_at_ms, updated_at_ms,
+admission_rule, admission_status, admission_asks, admission_round, admission_last_json,
+awaiting_cursor_ms, admission_deadline_ms, reminder_message_id`
 
 func scanTask(scanner interface{ Scan(...any) error }) (*model.Task, error) {
 	var t model.Task
-	var ctxJSON, attJSON, kwJSON, stepsJSON, refJSON string
+	var ctxJSON, attJSON, kwJSON, stepsJSON, refJSON, admJSON string
 	err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ChatID, &t.ChatName, &t.ThreadID, &t.SenderID, &t.SenderName, &t.AnchorMessageID,
 		&t.RouteName, &t.State, &t.DebounceFirstMs, &t.DebounceExpireMs, &t.AggregatedText, &ctxJSON, &attJSON,
@@ -332,9 +328,17 @@ func scanTask(scanner interface{ Scan(...any) error }) (*model.Task, error) {
 		&t.ExternalTaskID, &t.ExternalTaskURL, &t.L3Summary, &t.L3RootCause, &stepsJSON, &t.L3Limitations, &refJSON,
 		&t.ReportMode, &t.ReportSinkID, &t.ReportDocID, &t.ReportURL, &t.ReportSinkError, &t.NextPollAtMs, &t.TrackDeadlineMs,
 		&t.LastError, &t.CreatedAtMs, &t.UpdatedAtMs,
+		&t.AdmissionRule, &t.AdmissionStatus, &t.AdmissionAsks, &t.AdmissionRound, &admJSON,
+		&t.AwaitingCursorMs, &t.AdmissionDeadlineMs, &t.ReminderMessageID,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if admJSON != "" && admJSON != "null" {
+		var chk model.AdmissionCheck
+		if json.Unmarshal([]byte(admJSON), &chk) == nil {
+			t.AdmissionLast = &chk
+		}
 	}
 	_ = json.Unmarshal([]byte(ctxJSON), &t.Context)
 	_ = json.Unmarshal([]byte(attJSON), &t.Attachments)
@@ -465,13 +469,43 @@ type execer interface {
 }
 
 func (s *Store) saveTaskLocked(ex execer, t *model.Task) error {
+	_, err := s.saveTaskWhere(ex, t, "")
+	return err
+}
+
+// saveTaskWhere persists all mutable task columns; when expectState != "" the write only
+// applies if the row is still in that state (optimistic concurrency for HITL races).
+func (s *Store) saveTaskWhere(ex execer, t *model.Task, expectState string) (bool, error) {
 	t.UpdatedAtMs = nowMs()
+	admBytes := []byte("")
+	if t.AdmissionLast != nil {
+		admBytes, _ = json.Marshal(t.AdmissionLast)
+	}
 	ctxBytes, _ := json.Marshal(t.Context)
 	attBytes, _ := json.Marshal(t.Attachments)
 	kwBytes, _ := json.Marshal(t.Keywords)
 	stepsBytes, _ := json.Marshal(t.L3Steps)
 	refBytes, _ := json.Marshal(t.L3References)
-	_, err := ex.Exec(
+	where := " WHERE id=?"
+	if expectState != "" {
+		where = " WHERE id=? AND state=?"
+	}
+	args := []any{
+		t.ChatName, t.ThreadID, t.State, t.AggregatedText, string(ctxBytes), string(attBytes),
+		t.Intent, t.IntentConfidence, t.Summary, string(kwBytes),
+		t.ExecutorID, t.TargetAgent, t.DispatchMode, t.DedupDecision,
+		t.ExternalTaskID, t.ExternalTaskURL, t.L3Summary, t.L3RootCause, string(stepsBytes),
+		t.L3Limitations, string(refBytes),
+		t.ReportMode, t.ReportSinkID, t.ReportDocID, t.ReportURL, t.ReportSinkError,
+		t.NextPollAtMs, t.TrackDeadlineMs, t.LastError, t.UpdatedAtMs,
+		t.AdmissionRule, t.AdmissionStatus, t.AdmissionAsks, t.AdmissionRound, string(admBytes),
+		t.AwaitingCursorMs, t.AdmissionDeadlineMs, t.ReminderMessageID,
+		t.ID,
+	}
+	if expectState != "" {
+		args = append(args, expectState)
+	}
+	res, err := ex.Exec(
 		`UPDATE tasks SET
 		 chat_name=?, thread_id=?, state=?, aggregated_text=?, context_json=?, attachments_json=?,
 		 intent=?, intent_confidence=?, summary=?, keywords_json=?,
@@ -479,17 +513,16 @@ func (s *Store) saveTaskLocked(ex execer, t *model.Task) error {
 		 external_task_id=?, external_task_url=?, l3_summary=?, l3_root_cause=?, l3_steps_json=?,
 		 l3_limitations=?, l3_references_json=?,
 		 report_mode=?, report_sink_id=?, report_doc_id=?, report_url=?, report_sink_error=?,
-		 next_poll_at_ms=?, track_deadline_ms=?, last_error=?, updated_at_ms=?
-		 WHERE id=?`,
-		t.ChatName, t.ThreadID, t.State, t.AggregatedText, string(ctxBytes), string(attBytes),
-		t.Intent, t.IntentConfidence, t.Summary, string(kwBytes),
-		t.ExecutorID, t.TargetAgent, t.DispatchMode, t.DedupDecision,
-		t.ExternalTaskID, t.ExternalTaskURL, t.L3Summary, t.L3RootCause, string(stepsBytes),
-		t.L3Limitations, string(refBytes),
-		t.ReportMode, t.ReportSinkID, t.ReportDocID, t.ReportURL, t.ReportSinkError,
-		t.NextPollAtMs, t.TrackDeadlineMs, t.LastError, t.UpdatedAtMs, t.ID,
+		 next_poll_at_ms=?, track_deadline_ms=?, last_error=?, updated_at_ms=?,
+		 admission_rule=?, admission_status=?, admission_asks=?, admission_round=?, admission_last_json=?,
+		 awaiting_cursor_ms=?, admission_deadline_ms=?, reminder_message_id=?`+where,
+		args...,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // SaveTaskAndCreateDraft atomically updates Task and creates Draft.
@@ -592,7 +625,7 @@ func (s *Store) ListDrafts(stateFilter string) ([]*model.Draft, error) {
 	if stateFilter != "" && stateFilter != "ALL" {
 		rows, err = s.db.Query(`SELECT `+draftCols+` FROM drafts WHERE state = ? ORDER BY created_at_ms DESC LIMIT 200`, stateFilter)
 	} else {
-		rows, err = s.db.Query(`SELECT `+draftCols+` FROM drafts ORDER BY created_at_ms DESC LIMIT 200`)
+		rows, err = s.db.Query(`SELECT ` + draftCols + ` FROM drafts ORDER BY created_at_ms DESC LIMIT 200`)
 	}
 	if err != nil {
 		return nil, err
@@ -892,4 +925,58 @@ func levenshteinRunes(a, b string) int {
 		prev, curr = curr, prev
 	}
 	return prev[len(rb)]
+}
+
+// aggregateLocked creates or extends the sender's AGGREGATING task (sliding debounce window).
+func (s *Store) aggregateLocked(tx *sql.Tx, ev model.IMEvent, routeName string, windowMs, maxWaitMs, now int64) (string, error) {
+	var existingID, aggText, attJSON string
+	var firstMs int64
+	err := tx.QueryRow(
+		`SELECT id, aggregated_text, attachments_json, debounce_first_ms FROM tasks
+		 WHERE state = 'AGGREGATING' AND channel_id = ? AND chat_id = ? AND thread_id = ? AND sender_id = ?
+		 LIMIT 1`,
+		ev.ChannelID, ev.ChatID, ev.ThreadID, ev.Sender.UserID,
+	).Scan(&existingID, &aggText, &attJSON, &firstMs)
+
+	var taskID string
+	if errors.Is(err, sql.ErrNoRows) {
+		taskID = "tsk_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		firstMs = now
+		expireMs := now + windowMs
+		attBytes, _ := json.Marshal(ev.Attachments)
+		_, err = tx.Exec(
+			`INSERT INTO tasks(id, channel_id, chat_id, chat_name, thread_id, sender_id, sender_name, anchor_message_id,
+			 route_name, state, debounce_first_ms, debounce_expire_ms, aggregated_text, attachments_json, created_at_ms, updated_at_ms)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'AGGREGATING', ?, ?, ?, ?, ?, ?)`,
+			taskID, ev.ChannelID, ev.ChatID, ev.ChatName, ev.ThreadID, ev.Sender.UserID, ev.Sender.Name, ev.MessageID,
+			routeName, firstMs, expireMs, strings.TrimSpace(ev.TriggerText), string(attBytes), now, now,
+		)
+		if err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	} else {
+		taskID = existingID
+		expireMs := now + windowMs
+		if capMs := firstMs + maxWaitMs; expireMs > capMs {
+			expireMs = capMs
+		}
+		var atts []model.Attachment
+		_ = json.Unmarshal([]byte(attJSON), &atts)
+		atts = append(atts, ev.Attachments...)
+		attBytes, _ := json.Marshal(atts)
+		combined := strings.TrimSpace(aggText + "\n" + strings.TrimSpace(ev.TriggerText))
+		_, err = tx.Exec(
+			`UPDATE tasks SET debounce_expire_ms = ?, aggregated_text = ?, attachments_json = ?,
+			 chat_name = CASE WHEN ? != '' THEN ? ELSE chat_name END, updated_at_ms = ?
+			 WHERE id = ?`,
+			expireMs, combined, string(attBytes), ev.ChatName, ev.ChatName, now, taskID,
+		)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	return taskID, nil
 }
