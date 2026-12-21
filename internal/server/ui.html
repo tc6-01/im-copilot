@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IM Copilot · 本地人工审视台</title>
+  <style>
+    :root {
+      --bg: #0f1115; --panel: #161922; --card: #1c202b; --border: #2a3040;
+      --fg: #e6e9f2; --muted: #8b95ad; --primary: #4f7cff; --ok: #22c55e;
+      --warn: #f59e0b; --err: #ef4444;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f5f7fb; --panel: #ffffff; --card: #f9fafc; --border: #e2e7f0;
+        --fg: #182032; --muted: #64708a; --primary: #2563eb; --ok: #16a34a;
+        --warn: #d97706; --err: #dc2626;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); font-size: 13px; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    .tabs { display: flex; gap: 6px; }
+    button, select { font: inherit; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--fg); padding: 6px 10px; cursor: pointer; }
+    button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    button.warn { border-color: var(--warn); color: var(--warn); }
+    button.danger { border-color: var(--err); color: var(--err); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .layout { display: grid; grid-template-columns: 320px 1fr; height: calc(100vh - 49px); }
+    .sidebar { border-right: 1px solid var(--border); overflow-y: auto; background: var(--panel); }
+    .item { padding: 11px 14px; border-bottom: 1px solid var(--border); cursor: pointer; }
+    .item:hover, .item.active { background: var(--card); }
+    .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); margin-right: 4px; }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    .detail { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 14px; overflow-y: auto; }
+    .pane { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+    .box { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 10px; white-space: pre-wrap; line-height: 1.5; }
+    textarea { width: 100%; min-height: 190px; background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font: inherit; line-height: 1.55; resize: vertical; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .hit { background: rgba(245, 158, 11, 0.22); border-bottom: 2px solid var(--warn); padding: 0 2px; border-radius: 2px; }
+    .step { border-left: 2px solid var(--primary); padding: 4px 8px; margin-bottom: 6px; background: var(--card); border-radius: 0 4px 4px 0; }
+    a { color: var(--primary); text-decoration: none; }
+    .alert { background: rgba(239, 68, 68, 0.14); border: 1px solid var(--err); color: var(--err); padding: 6px 10px; border-radius: 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <strong>IM Copilot 审视台</strong>
+      <div class="tabs">
+        <button id="t-pending" class="primary" onclick="setTab('PENDING_REVIEW')">待审核</button>
+        <button id="t-all" onclick="setTab('ALL')">全部历史</button>
+        <button id="t-ignored" onclick="setTab('IGNORED')">已过滤</button>
+      </div>
+    </div>
+    <div id="health-bar" class="muted">检查状态中...</div>
+  </header>
+
+  <div class="layout">
+    <div id="list" class="sidebar"></div>
+    <div id="detail" class="detail">
+      <div class="pane"><div class="muted">从左侧选择一条待审核草稿或已过滤消息</div></div>
+      <div class="pane"></div>
+    </div>
+  </div>
+
+  <script>
+    let currentTab = 'PENDING_REVIEW';
+    let drafts = [];
+    let ignoredTasks = [];
+    let selectedId = null;
+    let availableSinks = [];
+    let sanitizeTimer = null;
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw { status: res.status, data };
+      return data;
+    }
+
+    function setTab(tab) {
+      currentTab = tab;
+      document.getElementById('t-pending').className = tab === 'PENDING_REVIEW' ? 'primary' : '';
+      document.getElementById('t-all').className = tab === 'ALL' ? 'primary' : '';
+      document.getElementById('t-ignored').className = tab === 'IGNORED' ? 'primary' : '';
+      selectedId = null;
+      refresh();
+    }
+
+    async function refresh() {
+      if (currentTab === 'IGNORED') {
+        const res = await api('/api/tasks/ignored');
+        ignoredTasks = res.tasks || [];
+        renderIgnoredList();
+      } else {
+        const res = await api('/api/drafts?state=' + encodeURIComponent(currentTab));
+        drafts = res.drafts || [];
+        renderDraftList();
+      }
+      refreshHealth();
+    }
+
+    async function refreshHealth() {
+      try {
+        const h = await api('/api/health');
+        availableSinks = h.sink_list || [];
+        const bad = [];
+        for (const [k, v] of Object.entries(h.channels || {})) if (!v.ok) bad.push(`${k}:${v.reason}`);
+        for (const [k, v] of Object.entries(h.executors || {})) if (!v.ok) bad.push(`${k}:${v.reason}`);
+        const bar = document.getElementById('health-bar');
+        bar.innerHTML = bad.length
+          ? `<span class="badge err">告警</span> ${escapeHtml(bad.join(' | '))}`
+          : `<span class="badge ok">健康</span> 插件运行正常 · 文档插件 ${availableSinks.length} 个`;
+      } catch (_) {}
+    }
+
+    function renderDraftList() {
+      const el = document.getElementById('list');
+      if (!drafts.length) {
+        el.innerHTML = '<div class="item muted">暂无草稿</div>';
+        document.getElementById('detail').innerHTML = '<div class="pane"><div class="muted">当前列表为空</div></div><div class="pane"></div>';
+        return;
+      }
+      if (!selectedId || !drafts.some(d => d.id === selectedId)) selectedId = drafts[0].id;
+      el.innerHTML = drafts.map(d => {
+        const t = d.task || {};
+        const stateCls = d.state === 'SENT' ? 'ok' : (d.state === 'SEND_FAILED' || d.state === 'SEND_UNKNOWN' ? 'err' : 'warn');
+        const trackBadge = t.state === 'TRACKING' ? '<span class="badge warn">追踪中</span>' : '';
+        return `<div class="item ${d.id === selectedId ? 'active' : ''}" onclick="selectDraft('${d.id}')">
+          <div class="row" style="justify-content:space-between">
+            <span><span class="badge">${escapeHtml(t.channel_id || '')}</span><span class="badge">${escapeHtml(d.kind)}</span>${trackBadge}</span>
+            <span class="badge ${stateCls}">${escapeHtml(d.state)}</span>
+          </div>
+          <div style="margin-top:5px;font-weight:600">${escapeHtml(t.summary || (t.aggregated_text || '').slice(0, 36))}</div>
+          <div class="muted" style="margin-top:3px">${escapeHtml(t.chat_name || t.chat_id || '')} · ${escapeHtml(t.target_agent || '人工处理')}</div>
+        </div>`;
+      }).join('');
+      renderDraftDetail(drafts.find(d => d.id === selectedId));
+    }
+
+    function selectDraft(id) {
+      selectedId = id;
+      renderDraftList();
+    }
+
+    function renderDraftDetail(d) {
+      if (!d) return;
+      const t = d.task || {};
+      const ctxHtml = (t.context || []).map(c =>
+        `<div><strong>${escapeHtml(c.sender?.name || c.sender?.user_id || '成员')}</strong>${c.is_follow ? ' <span class="badge">追问</span>' : ''}: ${escapeHtml(c.text)}</div>`
+      ).join('') || '<span class="muted">无额外上下文</span>';
+
+      const stepsHtml = (t.l3_steps || []).map(st =>
+        `<div class="step"><strong>${st.step_no}. [${escapeHtml(st.status || 'info')}] ${escapeHtml(st.action)}</strong>${st.source ? ` <span class="muted">(${escapeHtml(st.source)})</span>` : ''}<div class="muted">${escapeHtml(st.finding)}</div></div>`
+      ).join('') || '<div class="muted">暂无细分步骤记录</div>';
+
+      const sinkOptions = availableSinks.map(s =>
+        `<option value="${escapeHtml(s.id)}" ${s.id === t.report_sink_id ? 'selected' : ''}>${escapeHtml(s.id)} (${escapeHtml(s.adapter)})</option>`
+      ).join('');
+
+      const sinkBlock = availableSinks.length ? `
+        <div class="box">
+          <div class="row" style="justify-content:space-between">
+            <strong>排查过程文档输出（可选插件）</strong>
+            ${t.report_url ? `<a href="${escapeHtml(t.report_url)}" target="_blank">查看已生成文档 ↗</a>` : '<span class="muted">当前停留在原地</span>'}
+          </div>
+          ${t.report_sink_error ? `<div class="alert" style="margin-top:6px">上次发布失败：${escapeHtml(t.report_sink_error)}</div>` : ''}
+          <div class="row" style="margin-top:8px">
+            <select id="sink-select">${sinkOptions}</select>
+            <button onclick="publishReport('${t.id}')">${t.report_url ? '更新过程文档' : '输出为文档并附链接'}</button>
+          </div>
+        </div>` : `<div class="muted">未接入外部文档插件：排查过程默认停留在原地（上方步骤可见）。</div>`;
+
+      const unknownBar = d.state === 'SEND_UNKNOWN' ? `
+        <div class="alert">
+          回执状态未知（严禁盲目重发）。请先去原群确认消息是否已发出：
+          <div class="row" style="margin-top:6px">
+            <button onclick="resolveUnknown('${d.id}', true)">已确认发出</button>
+            <button class="warn" onclick="resolveUnknown('${d.id}', false)">未发出，允许重试</button>
+          </div>
+        </div>` : '';
+
+      document.getElementById('detail').innerHTML = `
+        <div class="pane">
+          <div class="row" style="justify-content:space-between">
+            <strong>原始提问与上下文</strong>
+            <div class="row">
+              ${t.external_task_url ? `<a href="${escapeHtml(t.external_task_url)}" target="_blank">打开下游工单 ↗</a>` : ''}
+              ${t.dedup_decision === 'append' ? `<button onclick="recreateIssue('${t.id}')">改为新建工单</button>` : ''}
+              ${t.state === 'TRACKING' ? `<button class="warn" onclick="stopTracking('${t.id}')">停止追踪</button>` : ''}
+            </div>
+          </div>
+          <div class="box"><strong>${escapeHtml(t.sender_name || t.sender_id || '')}：</strong>\n${escapeHtml(t.aggregated_text || '')}</div>
+          <div class="muted">群聊上下文与补拉追问</div>
+          <div class="box">${ctxHtml}</div>
+          <div class="muted">下游排查过程时间线（L3）</div>
+          <div>${stepsHtml}</div>
+          ${sinkBlock}
+        </div>
+        <div class="pane">
+          <div class="row" style="justify-content:space-between">
+            <strong>回复草稿（${escapeHtml(d.kind)} · ${escapeHtml(d.state)}）</strong>
+            <span class="muted">脱敏策略：${escapeHtml(d.sanitize_profile)}</span>
+          </div>
+          ${unknownBar}
+          ${d.send_error ? `<div class="alert">发送失败：${escapeHtml(d.send_error)}</div>` : ''}
+          <textarea id="draft-editor" oninput="onEditDraft('${d.id}')">${escapeHtml(d.current_text || '')}</textarea>
+          <div id="sanitize-preview"></div>
+          <div class="row">
+            <button class="primary" onclick="sendDraft('${d.id}')" ${d.state === 'SENT' || d.state === 'SEND_UNKNOWN' ? 'disabled' : ''}>发送</button>
+            <button onclick="copyDraft('${d.id}')">复制</button>
+            <select id="dismiss-reason">
+              <option value="已手动回复">忽略原因：已手动回复</option>
+              <option value="误判">忽略原因：误判</option>
+              <option value="无需回复">忽略原因：无需回复</option>
+              <option value="草稿质量差">忽略原因：草稿质量差</option>
+            </select>
+            <button class="danger" onclick="dismissDraft('${d.id}', ${t.state === 'TRACKING'})">忽略</button>
+          </div>
+        </div>
+      `;
+      renderSanitizeHits(d.current_text || '', d.sanitize_hits || []);
+    }
+
+    function renderSanitizeHits(text, hits) {
+      const box = document.getElementById('sanitize-preview');
+      if (!box) return;
+      if (!hits || !hits.length) {
+        box.innerHTML = '<div class="muted">脱敏扫描：未发现疑似敏感信息</div>';
+        return;
+      }
+      const rules = [...new Set(hits.map(h => h.rule))].join(', ');
+      const runes = Array.from(text);
+      let out = '', cur = 0;
+      for (const h of hits) {
+        if (h.start < cur) continue;
+        out += escapeHtml(runes.slice(cur, h.start).join(''));
+        out += `<span class="hit" title="${escapeHtml(h.rule)}">${escapeHtml(runes.slice(h.start, h.end).join(''))}</span>`;
+        cur = h.end;
+      }
+      out += escapeHtml(runes.slice(cur).join(''));
+      box.innerHTML = `<div class="muted" style="color:var(--warn);margin-bottom:4px">脱敏提醒（${hits.length} 处：${escapeHtml(rules)}，发送前需二次确认）</div><div class="box">${out}</div>`;
+    }
+
+    function onEditDraft(draftId) {
+      clearTimeout(sanitizeTimer);
+      sanitizeTimer = setTimeout(async () => {
+        const text = document.getElementById('draft-editor').value;
+        try {
+          const res = await api(`/api/drafts/${draftId}/preview-sanitize`, { method: 'POST', body: JSON.stringify({ text }) });
+          renderSanitizeHits(text, res.hits || []);
+        } catch (_) {}
+      }, 220);
+    }
+
+    async function sendDraft(draftId, confirmWarn = false) {
+      const text = document.getElementById('draft-editor').value;
+      try {
+        await api(`/api/drafts/${draftId}/send`, { method: 'POST', body: JSON.stringify({ text, confirm_warn: confirmWarn }) });
+        refresh();
+      } catch (err) {
+        if (err.status === 409 && err.data?.hits) {
+          const rules = [...new Set(err.data.hits.map(h => h.rule))].join(' / ');
+          if (confirm(`检测到 ${err.data.hits.length} 处疑似敏感信息（${rules}），确认仍要发送吗？`)) {
+            return sendDraft(draftId, true);
+          }
+          return;
+        }
+        alert('发送失败：' + (err.data?.error || JSON.stringify(err)));
+        refresh();
+      }
+    }
+
+    async function copyDraft(draftId) {
+      const text = document.getElementById('draft-editor').value;
+      await navigator.clipboard.writeText(text);
+      await api(`/api/drafts/${draftId}/mark-copied`, { method: 'POST', body: JSON.stringify({ text }) });
+      refresh();
+    }
+
+    async function dismissDraft(draftId, isTracking) {
+      const reason = document.getElementById('dismiss-reason').value;
+      const stopTracking = isTracking ? confirm('是否同时停止后台慢任务追踪？') : false;
+      await api(`/api/drafts/${draftId}/dismiss`, { method: 'POST', body: JSON.stringify({ reason, stop_tracking: stopTracking }) });
+      refresh();
+    }
+
+    async function resolveUnknown(draftId, markSent) {
+      await api(`/api/drafts/${draftId}/resolve-unknown`, { method: 'POST', body: JSON.stringify({ mark_sent: markSent }) });
+      refresh();
+    }
+
+    async function publishReport(taskId) {
+      const sinkId = document.getElementById('sink-select').value;
+      try {
+        const res = await api(`/api/tasks/${taskId}/publish-report`, { method: 'POST', body: JSON.stringify({ sink_id: sinkId }) });
+        const editor = document.getElementById('draft-editor');
+        if (res.url && editor && !editor.value.includes(res.url)) {
+          editor.value = editor.value.trim() + '\n详细排查过程见：' + res.url;
+        }
+        refresh();
+      } catch (err) {
+        alert('生成过程文档失败：' + (err.data?.error || '未知错误'));
+        refresh();
+      }
+    }
+
+    async function recreateIssue(taskId) {
+      await api(`/api/tasks/${taskId}/recreate-issue`, { method: 'POST' });
+      refresh();
+    }
+
+    async function stopTracking(taskId) {
+      await api(`/api/tasks/${taskId}/stop-tracking`, { method: 'POST' });
+      refresh();
+    }
+
+    function renderIgnoredList() {
+      const el = document.getElementById('list');
+      if (!ignoredTasks.length) {
+        el.innerHTML = '<div class="item muted">暂无被自动过滤的闲聊消息</div>';
+        document.getElementById('detail').innerHTML = '<div class="pane"><div class="muted">暂无数据</div></div><div class="pane"></div>';
+        return;
+      }
+      el.innerHTML = ignoredTasks.map(t => `
+        <div class="item">
+          <div class="row" style="justify-content:space-between">
+            <span class="badge">${escapeHtml(t.channel_id)}</span>
+            <span class="muted">${escapeHtml(t.chat_name || t.chat_id)}</span>
+          </div>
+          <div style="margin:6px 0">${escapeHtml(t.aggregated_text)}</div>
+          <div class="row">
+            <select id="prom-${t.id}">
+              <option value="doc_consult">doc_consult</option>
+              <option value="incident_debug">incident_debug</option>
+              <option value="data_query">data_query</option>
+            </select>
+            <button onclick="promoteTask('${t.id}')">转为待处理</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function promoteTask(taskId) {
+      const intent = document.getElementById('prom-' + taskId).value;
+      try {
+        await api(`/api/tasks/${taskId}/promote`, { method: 'POST', body: JSON.stringify({ intent }) });
+        setTab('PENDING_REVIEW');
+      } catch (err) {
+        alert('转派失败：' + (err.data?.error || '路由未配置该意图'));
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    const es = new EventSource('/api/events');
+    es.addEventListener('draft_upserted', () => refresh());
+    es.addEventListener('task_upserted', () => refresh());
+    es.addEventListener('health_changed', () => refreshHealth());
+    refresh();
+  </script>
+</body>
+</html>

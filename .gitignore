@@ -1,0 +1,20 @@
+# Build outputs
+/im-copilot
+/bin/
+*.test
+*.out
+
+# Local runtime & private config
+routing.local.yaml
+routing.yaml
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# macOS / Editor
+.DS_Store
+.idea/
+.vscode/

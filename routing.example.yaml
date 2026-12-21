@@ -1,0 +1,104 @@
+version: "1.2"
+
+defaults:
+  debounce_window_sec: 12
+  debounce_max_wait_sec: 30
+  context_before_limit: 10
+  fast_task_timeout_sec: 45
+  fast_poll_interval_sec: 3
+  slow_poll_interval_sec: 300
+  slow_track_max_hours: 24
+  draft_expire_hours: 8
+  triage_min_confidence: 0.7
+  unmatched_intent: "manual"
+  sanitize_profile: "strict"
+  interim_with_task_url: true
+  report_output:
+    mode: "none"
+
+channels:
+  dingtalk_main:
+    adapter: "dingtalk-dws"
+    enabled: true
+    config:
+      ai_tag: "true"
+  feishu_main:
+    adapter: "feishu-lark-cli"
+    enabled: true
+    config:
+      self_open_id: "${FEISHU_MY_OPEN_ID}"
+
+executors:
+  multica_internal:
+    adapter: "multica-mcp"
+    config:
+      profile: "internal"
+      app_url: "https://app.multica.internal"
+      server_url: "https://api.multica.internal"
+  # orca_local:
+  #   adapter: "orca-cli"
+  #   config:
+  #     worktree: "current"
+
+# 可选 S1 排查过程文档输出插件（不启用则默认停留在原地）
+report_sinks:
+  feishu_doc_support:
+    adapter: "feishu-doc"
+    enabled: false
+    config:
+      folder_token: "${FEISHU_REPORT_FOLDER}"
+  # gdrive_support:
+  #   adapter: "gdrive"
+  #   enabled: false
+  #   config:
+  #     webhook_url: "${GDRIVE_SINK_WEBHOOK}"
+
+sanitize_profiles:
+  strict:
+    warn: [private_ip, secret, sql, stack_trace, internal_hostname, db_table]
+    allow_hosts: ["app.multica.internal"]
+  engineering:
+    warn: [private_ip, secret]
+
+routes:
+  - name: "客服技术支持群-全量路由"
+    match:
+      chats:
+        - { channel: "dingtalk_main", chat_id: "cid_support_001" }
+        - { channel: "feishu_main",   chat_id: "oc_feishu_support_002" }
+    sanitize_profile: "strict"
+    interim_with_task_url: false
+    report_output:
+      mode: "optional"
+      sink: "feishu_doc_support"
+    intent_dispatch:
+      - intent: "doc_consult"
+        executor: "multica_internal"
+        target_agent: "shimo-expert"
+        mode: "fast"
+      - intent: "incident_debug"
+        executor: "multica_internal"
+        target_agent: "oncall-investigator"
+        mode: "slow"
+      - intent: "data_query"
+        executor: "multica_internal"
+        target_agent: "data-analyst"
+        mode: "slow"
+
+  - name: "后端研发群-仅技术与故障"
+    match:
+      chats:
+        - { channel: "feishu_main", chat_id: "oc_feishu_backend_009" }
+    sanitize_profile: "engineering"
+    interim_with_task_url: true
+    report_output:
+      mode: "none"
+    intent_dispatch:
+      - intent: "incident_debug"
+        executor: "multica_internal"
+        target_agent: "oncall-investigator"
+        mode: "slow"
+      - intent: "doc_consult"
+        executor: "multica_internal"
+        target_agent: "shimo-expert"
+        mode: "fast"
