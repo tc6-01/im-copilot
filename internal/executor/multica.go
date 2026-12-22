@@ -20,8 +20,14 @@ type MulticaExecutor struct {
 	profile     string
 	appURL      string
 	serverURL   string
-	runner      *cliexec.Runner
-	httpClient  *http.Client
+	// createStatus is passed explicitly so an agent-assigned issue starts a run regardless of
+	// the server's default status (a backlog default would silently never trigger the agent).
+	createStatus string
+	// allowDuplicate skips Multica's own active-duplicate refusal: IM Copilot has already run
+	// LLM dedup (append vs create) upstream, so a server-side refusal would only fail the task.
+	allowDuplicate bool
+	runner         *cliexec.Runner
+	httpClient     *http.Client
 }
 
 func NewMultica(adapterType, executorID string, cfg map[string]string, runner *cliexec.Runner) *MulticaExecutor {
@@ -29,15 +35,22 @@ func NewMultica(adapterType, executorID string, cfg map[string]string, runner *c
 	if bin == "" {
 		bin = "multica"
 	}
+	createStatus := strings.TrimSpace(cfg["create_status"])
+	if createStatus == "" {
+		createStatus = "todo"
+	}
+	allowDup := strings.TrimSpace(strings.ToLower(cfg["allow_duplicate"])) != "false"
 	return &MulticaExecutor{
-		adapterType: adapterType,
-		executorID:  executorID,
-		bin:         bin,
-		profile:     strings.TrimSpace(cfg["profile"]),
-		appURL:      strings.TrimRight(strings.TrimSpace(cfg["app_url"]), "/"),
-		serverURL:   strings.TrimRight(strings.TrimSpace(cfg["server_url"]), "/"),
-		runner:      runner,
-		httpClient:  &http.Client{Timeout: 8 * time.Second},
+		createStatus:   createStatus,
+		allowDuplicate: allowDup,
+		adapterType:    adapterType,
+		executorID:     executorID,
+		bin:            bin,
+		profile:        strings.TrimSpace(cfg["profile"]),
+		appURL:         strings.TrimRight(strings.TrimSpace(cfg["app_url"]), "/"),
+		serverURL:      strings.TrimRight(strings.TrimSpace(cfg["server_url"]), "/"),
+		runner:         runner,
+		httpClient:     &http.Client{Timeout: 8 * time.Second},
 	}
 }
 
@@ -133,6 +146,12 @@ func (m *MulticaExecutor) CreateTask(ctx context.Context, p CreateParams) (Creat
 		"--assignee", p.TargetAgent,
 		"--output", "json",
 	)
+	if m.createStatus != "none" {
+		args = append(args, "--status", m.createStatus)
+	}
+	if m.allowDuplicate {
+		args = append(args, "--allow-duplicate")
+	}
 	if len(p.AttachmentPath) > 0 {
 		args = append(args, "--allow-external-file")
 		for _, ap := range p.AttachmentPath {

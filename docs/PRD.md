@@ -382,7 +382,7 @@ routes:
     intent_dispatch:
       - intent: "doc_consult"
         executor: "multica_internal"
-        target_agent: "shimo-expert"
+        target_agent: "doc-expert"
         mode: "fast"               # 45s 内等结论，超时降级为 slow
       - intent: "incident_debug"
         executor: "multica_internal"
@@ -405,7 +405,7 @@ routes:
         mode: "slow"
       - intent: "doc_consult"
         executor: "multica_internal"
-        target_agent: "shimo-expert"
+        target_agent: "doc-expert"
         mode: "fast"
       # data_query / other 未声明 → 按 unmatched_intent 生成 manual 草稿
 ```
@@ -506,7 +506,7 @@ interface ExecutorPlugin {
 interface InvestigationStep {
   stepNo: number;                      // 步骤序号 1, 2, ...
   action: string;                      // 排查动作，如 "检索网关 5xx 错误日志"
-  source?: string;                     // 工具或数据源标识，如 "loki-gateway" / "shimo-kb"
+  source?: string;                     // 工具或数据源标识，如 "loki-gateway" / "kb-search"
   finding: string;                     // 观察到的客观证据或输出摘要
   status?: "ok" | "anomaly" | "info";  // 正常排除项 / 发现异常证据 / 一般信息
 }

@@ -32,6 +32,7 @@ type Config struct {
 	Executors        map[string]ExecutorConfig  `yaml:"executors"`
 	ReportSinks      map[string]SinkConfig      `yaml:"report_sinks"`
 	SanitizeProfiles map[string]SanitizeProfile `yaml:"sanitize_profiles"`
+	AdmissionRules   map[string]AdmissionRule   `yaml:"admission_rules"`
 	Routes           []Route                    `yaml:"routes"`
 
 	routeIndex map[string]*Route
@@ -58,6 +59,7 @@ type Defaults struct {
 	InterimWithTaskURL  *bool              `yaml:"interim_with_task_url"`
 	ReportOutput        ReportOutputConfig `yaml:"report_output"`
 	SendPolicy          string             `yaml:"send_policy"`
+	AdmissionRule       string             `yaml:"admission_rule"` // 全局默认准入规则，"none"/空 表示不启用
 }
 
 type ChannelConfig struct {
@@ -78,14 +80,14 @@ type SinkConfig struct {
 }
 
 type SanitizeProfile struct {
-	Warn       []string `yaml:"warn"`
-	AllowHosts []string `yaml:"allow_hosts"`
-	DBTables   []string `yaml:"db_tables"`
+	Warn       []string `yaml:"warn" json:"warn"`
+	AllowHosts []string `yaml:"allow_hosts" json:"allow_hosts"`
+	DBTables   []string `yaml:"db_tables" json:"db_tables"`
 }
 
 type ChatTarget struct {
-	Channel string `yaml:"channel"`
-	ChatID  string `yaml:"chat_id"`
+	Channel string `yaml:"channel" json:"channel"`
+	ChatID  string `yaml:"chat_id" json:"chat_id"`
 }
 
 type RouteMatch struct {
@@ -93,11 +95,12 @@ type RouteMatch struct {
 }
 
 type IntentDispatch struct {
-	Intent       string              `yaml:"intent"`
-	Executor     string              `yaml:"executor"`
-	TargetAgent  string              `yaml:"target_agent"`
-	Mode         string              `yaml:"mode"` // fast | slow
-	ReportOutput *ReportOutputConfig `yaml:"report_output,omitempty"`
+	Intent        string              `yaml:"intent"`
+	Executor      string              `yaml:"executor"`
+	TargetAgent   string              `yaml:"target_agent"`
+	Mode          string              `yaml:"mode"` // fast | slow
+	ReportOutput  *ReportOutputConfig `yaml:"report_output,omitempty"`
+	AdmissionRule string              `yaml:"admission_rule"` // 覆盖路由级准入规则；"none" 关闭
 }
 
 type Route struct {
@@ -106,6 +109,7 @@ type Route struct {
 	SanitizeProfile    string              `yaml:"sanitize_profile"`
 	InterimWithTaskURL *bool               `yaml:"interim_with_task_url"`
 	ReportOutput       *ReportOutputConfig `yaml:"report_output,omitempty"`
+	AdmissionRule      string              `yaml:"admission_rule"` // 本群默认准入规则
 	IntentDispatch     []IntentDispatch    `yaml:"intent_dispatch"`
 }
 
@@ -221,6 +225,12 @@ func (c *Config) Validate() error {
 	if err := c.validateReportOutput("defaults", c.Defaults.ReportOutput); err != nil {
 		return err
 	}
+	if err := c.normalizeAdmission(); err != nil {
+		return err
+	}
+	if err := c.checkAdmissionRef("defaults", c.Defaults.AdmissionRule); err != nil {
+		return err
+	}
 
 	c.routeIndex = make(map[string]*Route)
 	for i := range c.Routes {
@@ -241,6 +251,9 @@ func (c *Config) Validate() error {
 			if err := c.validateReportOutput("route "+r.Name, *r.ReportOutput); err != nil {
 				return err
 			}
+		}
+		if err := c.checkAdmissionRef("route "+r.Name, r.AdmissionRule); err != nil {
+			return err
 		}
 		if len(r.Match.Chats) == 0 {
 			return fmt.Errorf("config validation failed: route %q has empty match.chats", r.Name)
@@ -280,6 +293,9 @@ func (c *Config) Validate() error {
 				if err := c.validateReportOutput(fmt.Sprintf("route %q intent %q", r.Name, d.Intent), *d.ReportOutput); err != nil {
 					return err
 				}
+			}
+			if err := c.checkAdmissionRef(fmt.Sprintf("route %q intent %q", r.Name, d.Intent), d.AdmissionRule); err != nil {
+				return err
 			}
 		}
 	}
